@@ -1,0 +1,31 @@
+# Rust / Cargo 构建产物（应用类项目建议保留 Cargo.lock）
+/target/
+**/*.rs.bk
+*.pdb
+
+# 运行时便携配置、缓存与原子写入临时文件
+config.json
+library.json
+/covers/
+*.tmp
+.write-test-*
+
+# 本地外置工具与压缩包
+ffmpeg.exe
+ffprobe.exe
+*.zip
+
+# 编辑器与 IDE
+.vscode/
+.idea/
+.vs/
+*.suo
+*.user
+*.swp
+*.swo
+
+# 系统杂项
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
