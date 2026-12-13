@@ -1305,23 +1305,25 @@ impl<'a> DrawCtx<'a> {
             };
             let status_color = if entry.exists { theme::TEXT_MUTED } else { theme::DANGER };
             let status_w = 88.0;
+            let status_l = (text_r - status_w).max(text_l);
+            let info_r = (status_l - 8.0).max(text_l);
 
             self.res.draw_text(
                 &entry.name,
                 &self.fmt.body_semibold,
-                rect(text_l, row.card.top + 11.0, (text_r - status_w).max(text_l), row.card.top + 32.0),
+                rect(text_l, row.card.top + 11.0, info_r, row.card.top + 32.0),
                 name_color,
             );
             self.res.draw_text(
                 &status_text,
                 &self.fmt.small_right,
-                rect((text_r - status_w).max(text_l), row.card.top + 12.0, text_r, row.card.top + 31.0),
+                rect(status_l, row.open_btn.top, text_r, row.open_btn.bottom),
                 status_color,
             );
             self.res.draw_text(
                 &entry.path,
                 &self.fmt.caption,
-                rect(text_l, row.card.top + 35.0, text_r, row.card.top + 53.0),
+                rect(text_l, row.card.top + 35.0, info_r, row.card.top + 53.0),
                 theme::TEXT_DIM,
             );
 
