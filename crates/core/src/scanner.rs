@@ -34,6 +34,8 @@ pub struct ScanResult {
     pub series: Vec<Series>,
     pub file_count: usize,
     pub skipped: usize,
+    pub skipped_links: usize,
+    pub offline_roots: Vec<String>,
     pub elapsed: Duration,
     pub cancelled: bool,
 }
@@ -59,6 +61,8 @@ where
     let mut groups: HashMap<String, GroupBuilder> = HashMap::new();
     let mut file_count = 0usize;
     let mut skipped = 0usize;
+    let mut skipped_links = 0usize;
+    let mut offline_roots = Vec::new();
 
     for (idx, root) in active.iter().enumerate() {
         if cancel.load(AtomicOrdering::Relaxed) {
@@ -66,6 +70,8 @@ where
                 series: Vec::new(),
                 file_count,
                 skipped,
+                skipped_links,
+                offline_roots,
                 elapsed: started.elapsed(),
                 cancelled: true,
             };
@@ -79,7 +85,7 @@ where
 
         let root_dir = PathBuf::from(&root.path);
         if !root_dir.is_dir() {
-            skipped += 1;
+            offline_roots.push(root.path.clone());
             continue;
         }
 
@@ -92,6 +98,8 @@ where
                     series: Vec::new(),
                     file_count,
                     skipped,
+                    skipped_links,
+                    offline_roots,
                     elapsed: started.elapsed(),
                     cancelled: true,
                 };
@@ -124,6 +132,7 @@ where
                     }
                 };
                 if file_type.is_symlink() {
+                    skipped_links += 1;
                     continue;
                 }
 
@@ -147,6 +156,18 @@ where
                 }
             }
         }
+    }
+
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return ScanResult {
+            series: Vec::new(),
+            file_count,
+            skipped,
+            skipped_links,
+            offline_roots,
+            elapsed: started.elapsed(),
+            cancelled: true,
+        };
     }
 
     let mut raw_groups: Vec<GroupBuilder> = groups.into_values().collect();
@@ -179,6 +200,8 @@ where
         series,
         file_count,
         skipped,
+        skipped_links,
+        offline_roots,
         elapsed: started.elapsed(),
         cancelled: false,
     }
@@ -213,17 +236,12 @@ fn add_file(
         .unwrap_or_default();
     let parsed = parser::parse_file_name(&file_name);
 
-    // 跳过 S2 / Season 3 / 第二季 等季子目录，定位到作品主目录
+    // 跳过季子目录（S2 / Season 3 / 第二季）及特典子目录（Extras / Specials / SP / 特典等），定位到作品主目录
     let mut show_folder = folder.clone();
     let mut folder_season = None;
+    let mut folder_is_special = false;
     while !eq_path(&normalize_dir_key(&show_folder), normalized_root) {
         let dir_name = folder_display_name(&show_folder);
-        let Some(season) = parser::parse_season_folder(dir_name) else {
-            break;
-        };
-        if folder_season.is_none() {
-            folder_season = Some(season);
-        }
         let Some(parent) = Path::new(&show_folder).parent() else {
             break;
         };
@@ -231,7 +249,19 @@ fn add_file(
         if parent_str.is_empty() || eq_path(&parent_str, &show_folder) {
             break;
         }
-        show_folder = parent_str;
+        if let Some(season) = parser::parse_season_folder(dir_name) {
+            if folder_season.is_none() {
+                folder_season = Some(season);
+            }
+            show_folder = parent_str;
+        } else if is_extra_subfolder(dir_name)
+            && !eq_path(&normalize_dir_key(&parent_str), normalized_root)
+        {
+            folder_is_special = true;
+            show_folder = parent_str;
+        } else {
+            break;
+        }
     }
 
     let normalized_show = normalize_dir_key(&show_folder);
@@ -271,9 +301,51 @@ fn add_file(
 
     *group.titles.entry(title).or_insert(0) += 1;
     let season = parsed.season.or(folder_season);
-    group.files.push(build_media(file, &file_name, meta, root, &parsed, season, folder));
+    group.files.push(build_media(
+        file,
+        &file_name,
+        meta,
+        root,
+        &parsed,
+        season,
+        folder_is_special,
+        folder,
+    ));
 }
 
+fn is_extra_subfolder(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "extra"
+            | "extras"
+            | "special"
+            | "specials"
+            | "sp"
+            | "sps"
+            | "ova"
+            | "ovas"
+            | "oad"
+            | "oads"
+            | "bonus"
+            | "featurettes"
+            | "ncop"
+            | "nced"
+            | "oped"
+            | "pv"
+            | "cm"
+            | "menu"
+            | "menus"
+            | "特典"
+            | "映像特典"
+            | "番外"
+            | "番外篇"
+            | "花絮"
+            | "预告"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_media(
     file: &Path,
     file_name: &str,
@@ -281,6 +353,7 @@ fn build_media(
     root: &LibraryRoot,
     parsed: &ParsedName,
     season: Option<u32>,
+    folder_is_special: bool,
     folder_path: String,
 ) -> MediaFile {
     let modified_unix = meta.modified().map(system_time_to_unix).unwrap_or(0);
@@ -294,7 +367,7 @@ fn build_media(
         season,
         episode: parsed.episode,
         special_number: parsed.special_number,
-        is_special: parsed.is_special,
+        is_special: parsed.is_special || folder_is_special,
         release_group: parsed.release_group.clone(),
         size_bytes: meta.len(),
         modified_unix,

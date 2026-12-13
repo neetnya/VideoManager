@@ -70,6 +70,7 @@ struct DialogState {
     input_frame: Option<RECT>,
     input: Option<DarkTextInput>,
     buttons: Vec<DialogButton>,
+    default_btn: u32,
     hover_btn: Option<u32>,
     pressed_btn: Option<u32>,
     tracking_mouse: bool,
@@ -166,6 +167,7 @@ pub unsafe fn show_rename_dialog(
         "",
         Some((input_frame, edit_dip, current_title)),
         buttons,
+        1,
     );
 
     match btn_id {
@@ -227,7 +229,19 @@ pub unsafe fn show_confirm_dialog(
         },
     ];
 
-    let (btn_id, _) = run_modal(owner, dpi, w_px, h_px, headline, detail, warning, None, buttons);
+    let default_btn = if danger { 2 } else { 1 };
+    let (btn_id, _) = run_modal(
+        owner,
+        dpi,
+        w_px,
+        h_px,
+        headline,
+        detail,
+        warning,
+        None,
+        buttons,
+        default_btn,
+    );
     btn_id == Some(1)
 }
 
@@ -242,6 +256,7 @@ unsafe fn run_modal(
     warning: &str,
     edit_spec: Option<(RECT, D2D_RECT_F, &str)>,
     buttons: Vec<DialogButton>,
+    default_btn: u32,
 ) -> (Option<u32>, String) {
     let Ok(hmodule) = GetModuleHandleW(None) else {
         return (None, String::new());
@@ -292,7 +307,8 @@ unsafe fn run_modal(
         None => (None, None),
     };
 
-    let mut state = Box::new(DialogState {
+    let edit_hwnd = input.as_ref().map(|e| e.hwnd());
+    let state = Box::new(DialogState {
         dpi,
         width_px,
         height_px,
@@ -302,6 +318,7 @@ unsafe fn run_modal(
         input_frame,
         input,
         buttons,
+        default_btn,
         hover_btn: None,
         pressed_btn: None,
         tracking_mouse: false,
@@ -313,19 +330,20 @@ unsafe fn run_modal(
         done: false,
     });
 
-    let state_ptr: *mut DialogState = &mut *state;
+    // 移交所有权给裸指针，模态循环期间不持有 Box / &mut 引用，避免与 dialog_wnd_proc 重入产生别名 UB
+    let state_ptr: *mut DialogState = Box::into_raw(state);
     util::set_window_ptr(hwnd, GWLP_USERDATA, state_ptr as isize);
 
     let _ = EnableWindow(owner, BOOL::from(false));
     let _ = ShowWindow(hwnd, SW_SHOW);
-    if let Some(ref edit) = state.input {
-        edit.focus_and_select_all();
+    if let Some(child_hwnd) = edit_hwnd {
+        text_input::focus_hwnd_select_all(child_hwnd);
     } else {
         let _ = SetFocus(hwnd);
     }
 
     let mut msg = MSG::default();
-    while !state.done {
+    while !std::ptr::addr_of!((*state_ptr).done).read() {
         let ret = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
         if ret <= 0 {
             if ret == 0 {
@@ -342,6 +360,7 @@ unsafe fn run_modal(
     let _ = DestroyWindow(hwnd);
     let _ = SetActiveWindow(owner);
 
+    let state = Box::from_raw(state_ptr);
     (state.result_btn, state.result_text.clone())
 }
 
@@ -466,7 +485,8 @@ unsafe extern "system" fn dialog_wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_RETURN.0 {
-                finish_dialog(state, Some(1));
+                let target = state.default_btn;
+                finish_dialog(state, Some(target));
                 return LRESULT(0);
             }
             if vk == VK_ESCAPE.0 {
@@ -476,7 +496,8 @@ unsafe extern "system" fn dialog_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_APP_INPUT_ENTER => {
-            finish_dialog(state, Some(1));
+            let target = state.default_btn;
+            finish_dialog(state, Some(target));
             LRESULT(0)
         }
         WM_APP_INPUT_ESCAPE | WM_CLOSE => {
@@ -584,10 +605,11 @@ unsafe fn paint_dialog(hwnd: HWND, state: &DialogState) {
     // 按钮
     for btn in &state.buttons {
         let hovered = state.hover_btn == Some(btn.id);
+        let is_default = state.default_btn == btn.id;
         let (fill, border, fg) = match btn.style {
             BtnStyle::Secondary => (
                 if hovered { theme::GDI_BTN_HOVER } else { theme::GDI_BTN_BG },
-                theme::GDI_DIALOG_BORDER,
+                if is_default { theme::GDI_ACCENT } else { theme::GDI_DIALOG_BORDER },
                 theme::GDI_TEXT,
             ),
             BtnStyle::Accent => {

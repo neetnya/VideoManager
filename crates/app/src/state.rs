@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use videomanager_core::cover::CoverService;
 use videomanager_core::models::{
-    clean_absolute_path, eq_path, now_unix_secs, path_map_key, AppConfig, CardSize, LibraryRoot,
-    MediaFile, Series, SortField, CURRENT_CACHE_VERSION,
+    clean_absolute_path, eq_path, is_subpath_or_eq, now_unix_secs, path_map_key, AppConfig,
+    CardSize, LibraryRoot, MediaFile, Series, SortField, CURRENT_CACHE_VERSION,
 };
 use videomanager_core::natural::{compare_natural, compare_str_ci};
 use videomanager_core::scanner;
@@ -197,6 +197,9 @@ pub struct AppState {
     pub busy: BusyState,
     pub scanning: bool,
     pub pending_cover_count: usize,
+    pub batch_pending_keys: HashSet<String>,
+    pub single_pending_keys: HashMap<String, u32>,
+    pub failed_covers_dirty: bool,
     pub anim_phase: f32,
     pub cover_variant: u32,
 }
@@ -245,13 +248,16 @@ impl AppState {
             busy: BusyState::Idle,
             scanning: false,
             pending_cover_count: 0,
+            batch_pending_keys: HashSet::new(),
+            single_pending_keys: HashMap::new(),
+            failed_covers_dirty: false,
             anim_phase: 0.0,
             cover_variant: 0,
         };
 
         let cached = state.storage.load_cache();
         if !cached.is_empty() {
-            state.apply_series_list(cached);
+            state.apply_series_list(cached, &[]);
         }
         state.sync_roots_view();
         state
@@ -267,25 +273,43 @@ impl AppState {
         self.storage.save_config(&self.config);
     }
 
-    pub fn apply_series_list(&mut self, mut list: Vec<Series>) {
-        let mut next = Vec::with_capacity(list.len());
+    pub fn apply_series_list(&mut self, mut list: Vec<Series>, offline_roots: &[String]) {
+        let preserved: Vec<CardEntry> = if offline_roots.is_empty() {
+            Vec::new()
+        } else {
+            self.cards
+                .drain(..)
+                .filter(|c| offline_roots.iter().any(|r| eq_path(&c.series.root_path, r)))
+                .collect()
+        };
+
+        let mut next = Vec::with_capacity(list.len() + preserved.len());
+        let mut seen_keys = HashSet::with_capacity(list.len() + preserved.len());
         for mut s in list.drain(..) {
             if s.files.is_empty() {
                 continue;
             }
             s.files.sort_by(scanner::compare_media_files);
-            if let Some(custom) = self.config.title_overrides.get(&s.key) {
-                s.title = custom.clone();
+            if let Some(custom) = map_get_ci(&self.config.title_overrides, &s.key) {
+                s.title = custom.to_string();
             }
             let cover_path = self.storage.cover_path_for(&s.key);
             s.cover_path = Some(cover_path.to_string_lossy().into_owned());
             s.season_label = scanner::compute_season_label(&s.files);
+            seen_keys.insert(path_map_key(&s.key));
             next.push(CardEntry::from_series(s, &self.recent_ranks));
+        }
+        for mut card in preserved {
+            if seen_keys.insert(path_map_key(&card.series.key)) {
+                card.recent_rank = compute_recent_rank(&card.series, &self.recent_ranks);
+                next.push(card);
+            }
         }
 
         self.cards = next;
         self.recompute_total_videos();
-        self.pending_cover_count = 0;
+        self.batch_pending_keys.clear();
+        self.sync_cover_pending();
 
         // 若之前选中的作品已不存在则关闭抽屉
         if let Some(ref key) = self.selected_key {
@@ -300,12 +324,62 @@ impl AppState {
     }
 
     pub fn find_card_index(&self, key: &str) -> Option<usize> {
-        self.cards.iter().position(|c| c.series.key == key)
+        let target = path_map_key(key);
+        self.cards
+            .iter()
+            .position(|c| path_map_key(&c.series.key) == target)
     }
 
     pub fn selected_card(&self) -> Option<&CardEntry> {
-        let key = self.selected_key.as_deref()?;
-        self.cards.iter().find(|c| c.series.key == key)
+        let idx = self.selected_card_index()?;
+        self.cards.get(idx)
+    }
+
+    pub fn sync_cover_pending(&mut self) {
+        let mut count = 0usize;
+        for card in &mut self.cards {
+            let norm = path_map_key(&card.series.key);
+            let pending = self.batch_pending_keys.contains(&norm)
+                || self.single_pending_keys.contains_key(&norm);
+            card.cover_pending = pending;
+            if pending {
+                count += 1;
+            }
+        }
+        self.pending_cover_count = count;
+    }
+
+    pub fn is_cover_marked_failed(&self, series: &Series) -> bool {
+        let Some(fp) = cover_fingerprint(series) else {
+            return false;
+        };
+        map_get_ci(&self.config.failed_covers, &series.key) == Some(fp.as_str())
+    }
+
+    /// 记录封面抽取结果；返回 `failed_covers` 是否发生变化。
+    /// 若源文件当前不存在（例如外接盘中途断开），不将其记为失败。
+    pub fn record_cover_outcome(&mut self, series_key: &str, ok: bool) -> bool {
+        if ok {
+            return map_remove_ci(&mut self.config.failed_covers, series_key);
+        }
+        let Some(idx) = self.find_card_index(series_key) else {
+            return false;
+        };
+        let Some(first) = self.cards[idx].series.first_file() else {
+            return false;
+        };
+        if !Path::new(&first.full_path).is_file() {
+            return false;
+        }
+        let Some(fp) = cover_fingerprint(&self.cards[idx].series) else {
+            return false;
+        };
+        if map_get_ci(&self.config.failed_covers, series_key) == Some(fp.as_str()) {
+            false
+        } else {
+            map_insert_ci(&mut self.config.failed_covers, series_key, fp);
+            true
+        }
     }
 
     pub fn selected_card_index(&self) -> Option<usize> {
@@ -428,9 +502,7 @@ impl AppState {
         }
         self.cards[idx].series.title = trimmed.to_string();
         self.cards[idx].refresh_metadata(&self.recent_ranks);
-        self.config
-            .title_overrides
-            .insert(key.to_string(), trimmed.to_string());
+        map_insert_ci(&mut self.config.title_overrides, key, trimmed.to_string());
         self.rebuild_visible();
         self.save_cache_and_config();
         self.status_text = format!("已重命名为「{trimmed}」");
@@ -442,7 +514,7 @@ impl AppState {
             return false;
         };
         let orig = self.cards[idx].series.original_title.clone();
-        self.config.title_overrides.remove(key);
+        map_remove_ci(&mut self.config.title_overrides, key);
         if self.cards[idx].series.title == orig {
             self.save_config();
             return false;
@@ -456,14 +528,25 @@ impl AppState {
     }
 
     pub fn add_root_paths(&mut self, paths: &[String]) -> usize {
+        let mut candidates: Vec<String> = paths
+            .iter()
+            .map(|raw| raw.trim())
+            .filter(|t| !t.is_empty() && Path::new(t).is_dir())
+            .map(|t| clean_absolute_path(Path::new(t)))
+            .collect();
+        // 先处理层级更浅的目录，避免同批拖入父子目录时保留子目录而丢弃父目录
+        candidates.sort_by_key(|p| Path::new(p).components().count());
+
         let mut added = 0usize;
-        for raw in paths {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
-                continue;
-            }
-            let full = clean_absolute_path(Path::new(trimmed));
-            if self.config.roots.iter().any(|r| eq_path(&r.path, &full)) {
+        let mut skipped_overlap = 0usize;
+        for full in candidates {
+            if self
+                .config
+                .roots
+                .iter()
+                .any(|r| is_subpath_or_eq(&full, &r.path) || is_subpath_or_eq(&r.path, &full))
+            {
+                skipped_overlap += 1;
                 continue;
             }
             self.config.roots.push(LibraryRoot::new(full));
@@ -472,7 +555,13 @@ impl AppState {
         if added > 0 {
             self.save_config();
             self.sync_roots_view();
-            self.status_text = format!("已添加 {added} 个媒体目录");
+            self.status_text = if skipped_overlap > 0 {
+                format!("已添加 {added} 个媒体目录，忽略 {skipped_overlap} 个重复或嵌套目录")
+            } else {
+                format!("已添加 {added} 个媒体目录")
+            };
+        } else if skipped_overlap > 0 {
+            self.status_text = "目录已存在或与现有目录存在嵌套".to_string();
         }
         added
     }
@@ -502,7 +591,7 @@ impl AppState {
         self.cards
             .retain(|c| !eq_path(&c.series.root_path, &removed.path));
         self.recompute_total_videos();
-        self.pending_cover_count = self.cards.iter().filter(|c| c.cover_pending).count();
+        self.sync_cover_pending();
         self.rebuild_visible();
         self.sync_roots_view();
         self.save_cache_and_config();
@@ -548,7 +637,7 @@ impl AppState {
         }
 
         self.recompute_total_videos();
-        self.pending_cover_count = self.cards.iter().filter(|c| c.cover_pending).count();
+        self.sync_cover_pending();
         self.rebuild_visible();
         self.sync_roots_view();
         self.save_cache_and_config();
@@ -574,11 +663,8 @@ impl AppState {
         };
     }
 
-    pub fn effective_ffmpeg_display(&self) -> String {
-        if let Some(p) = self.covers.ffmpeg_path() {
-            return p.to_string_lossy().into_owned();
-        }
-        self.config.ffmpeg_path.clone().unwrap_or_default()
+    pub fn configured_ffmpeg_display(&self) -> &str {
+        self.config.ffmpeg_path.as_deref().unwrap_or("")
     }
 
     pub fn ffmpeg_status_text(&self) -> String {
@@ -753,6 +839,39 @@ fn compute_recent_rank(series: &Series, ranks: &HashMap<String, usize>) -> usize
         .filter_map(|f| ranks.get(&path_map_key(&f.full_path)).copied())
         .min()
         .unwrap_or(usize::MAX)
+}
+
+fn cover_fingerprint(series: &Series) -> Option<String> {
+    let first = series.first_file()?;
+    Some(format!(
+        "{}|{}|{}",
+        path_map_key(&first.full_path),
+        first.size_bytes,
+        first.modified_unix
+    ))
+}
+
+fn map_get_ci<'a>(map: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    if let Some(v) = map.get(key) {
+        return Some(v.as_str());
+    }
+    let norm = path_map_key(key);
+    map.iter()
+        .find(|(k, _)| path_map_key(k) == norm)
+        .map(|(_, v)| v.as_str())
+}
+
+fn map_insert_ci(map: &mut HashMap<String, String>, key: &str, value: String) {
+    let norm = path_map_key(key);
+    map.retain(|k, _| path_map_key(k) != norm);
+    map.insert(key.to_string(), value);
+}
+
+fn map_remove_ci(map: &mut HashMap<String, String>, key: &str) -> bool {
+    let norm = path_map_key(key);
+    let before = map.len();
+    map.retain(|k, _| path_map_key(k) != norm);
+    map.len() != before
 }
 
 fn build_search_blob(series: &Series) -> String {

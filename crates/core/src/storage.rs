@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime};
 use crate::cover::replace_file;
 use crate::hash;
 use crate::models::{
-    clean_absolute_path, path_map_key, AppConfig, LibraryCache, Series, CURRENT_CACHE_VERSION,
+    clean_absolute_path, now_unix_secs, path_map_key, AppConfig, LibraryCache, Series,
+    CURRENT_CACHE_VERSION,
 };
 
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -64,14 +65,24 @@ impl AppStorage {
         self.data_dir.join("library.json")
     }
 
-    /// 读取 `config.json`；缺失或解析失败时返回默认配置。
+    /// 读取 `config.json`；缺失或解析失败时返回默认配置（损坏的非空文件会先备份为 `.bak`）。
     pub fn load_config(&self) -> AppConfig {
         let _guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.config_file();
-        let Ok(text) = fs::read_to_string(path) else {
+        let Ok(bytes) = fs::read(&path) else {
             return AppConfig::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        if slice.iter().all(|b| b.is_ascii_whitespace()) {
+            return AppConfig::default();
+        }
+        match serde_json::from_slice(slice) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                backup_corrupt_file(&path);
+                AppConfig::default()
+            }
+        }
     }
 
     /// 原子写入 `config.json`。
@@ -117,9 +128,10 @@ impl AppStorage {
         let _ = fs::remove_file(self.cache_file());
     }
 
-    /// 按作品键的 SHA-256 前 20 位生成封面缓存路径。
+    /// 按规范化作品键的 SHA-256 前 20 位生成封面缓存路径（Windows 下忽略大小写差异）。
     pub fn cover_path_for(&self, series_key: &str) -> PathBuf {
-        let name = format!("{}.jpg", hash::short_hex(series_key.as_bytes(), 20));
+        let norm_key = path_map_key(series_key);
+        let name = format!("{}.jpg", hash::short_hex(norm_key.as_bytes(), 20));
         self.cover_dir.join(name)
     }
 
@@ -175,7 +187,8 @@ impl AppStorage {
         let mut removed = 0usize;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.to_ascii_lowercase().contains(".tmp.") {
+            let lower = name.to_ascii_lowercase();
+            if !lower.ends_with(".jpg") || lower.contains(".tmp.") {
                 continue;
             }
             let path = entry.path();
@@ -222,6 +235,15 @@ fn try_prepare_dir(data_dir: &Path, cover_dir: &Path) -> bool {
     }
     let _ = fs::remove_file(&probe);
     true
+}
+
+fn backup_corrupt_file(path: &Path) {
+    let ts = now_unix_secs();
+    let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let backup = PathBuf::from(format!("{}.{ts}-{seq}.bak", path.to_string_lossy()));
+    if fs::rename(path, &backup).is_err() {
+        let _ = fs::copy(path, &backup);
+    }
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {

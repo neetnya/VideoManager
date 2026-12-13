@@ -93,12 +93,14 @@ pub struct AppConfig {
     pub window_height: i32,
     pub window_x: Option<i32>,
     pub window_y: Option<i32>,
+    pub window_rect_px: Option<[i32; 4]>,
     pub window_maximized: bool,
     pub last_scan_unix: Option<u64>,
     pub cache_version: u32,
     pub card_size: CardSize,
     pub sort_field: SortField,
     pub sort_desc: bool,
+    pub failed_covers: HashMap<String, String>,
 }
 
 impl Default for AppConfig {
@@ -116,12 +118,14 @@ impl Default for AppConfig {
             window_height: 860,
             window_x: None,
             window_y: None,
+            window_rect_px: None,
             window_maximized: true,
             last_scan_unix: None,
             cache_version: CURRENT_CACHE_VERSION,
             card_size: CardSize::Medium,
             sort_field: SortField::Title,
             sort_desc: false,
+            failed_covers: HashMap::new(),
         }
     }
 }
@@ -447,6 +451,35 @@ pub fn eq_path(a: &str, b: &str) -> bool {
     } else {
         ta == tb
     }
+}
+
+/// 判断 `child` 是否与 `parent` 相同或位于其子目录下（规范化后按路径段比较）。
+pub fn is_subpath_or_eq(child: &str, parent: &str) -> bool {
+    let nc = normalize_dir_key(child);
+    let np = normalize_dir_key(parent);
+    if nc.is_empty() || np.is_empty() {
+        return false;
+    }
+    if eq_path(&nc, &np) {
+        return true;
+    }
+    let mut child_it = Path::new(&nc).components();
+    for p_comp in Path::new(&np).components() {
+        let Some(c_comp) = child_it.next() else {
+            return false;
+        };
+        let ps = p_comp.as_os_str().to_string_lossy();
+        let cs = c_comp.as_os_str().to_string_lossy();
+        let matched = if cfg!(windows) {
+            ps.to_lowercase() == cs.to_lowercase()
+        } else {
+            ps == cs
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 /// 生成用于 HashMap 的规范化路径键。

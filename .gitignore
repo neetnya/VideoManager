@@ -8,6 +8,7 @@ config.json
 library.json
 /covers/
 *.tmp
+*.bak
 .write-test-*
 
 # 本地外置工具与压缩包

@@ -3,11 +3,12 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use videomanager_core::cover::CoverService;
 use videomanager_core::models::{path_map_key, LibraryRoot};
@@ -69,6 +70,7 @@ pub enum WorkerEvent {
         gen: u64,
         result: ScanResult,
         prune_after: bool,
+        panicked: bool,
     },
     CoverExtracted {
         gen: u64,
@@ -85,6 +87,8 @@ pub enum WorkerEvent {
     SingleCoverFinished {
         series_key: String,
         output_path: String,
+        clear_gen: u64,
+        variant: u32,
         ok: bool,
     },
     CoversCleared,
@@ -112,6 +116,21 @@ pub enum WorkerEvent {
     },
 }
 
+struct TaskGuard(Arc<AtomicUsize>);
+
+impl TaskGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct WorkerHub {
     hwnd: SendHwnd,
     tx: mpsc::Sender<WorkerEvent>,
@@ -120,6 +139,9 @@ pub struct WorkerHub {
     scan_cancel: Arc<AtomicBool>,
     cover_gen: Arc<AtomicU64>,
     cover_cancel: Arc<AtomicBool>,
+    single_cover_gen: Arc<AtomicU64>,
+    single_cover_cancel: Arc<AtomicBool>,
+    active_cover_tasks: Arc<AtomicUsize>,
     io_inflight: Arc<Mutex<HashSet<(String, u32)>>>,
     io_queue: Arc<(Mutex<VecDeque<(String, u32)>>, std::sync::Condvar)>,
     io_shutdown: Arc<AtomicBool>,
@@ -180,6 +202,9 @@ impl WorkerHub {
             scan_cancel: Arc::new(AtomicBool::new(false)),
             cover_gen: Arc::new(AtomicU64::new(0)),
             cover_cancel: Arc::new(AtomicBool::new(false)),
+            single_cover_gen: Arc::new(AtomicU64::new(0)),
+            single_cover_cancel: Arc::new(AtomicBool::new(false)),
+            active_cover_tasks: Arc::new(AtomicUsize::new(0)),
             io_inflight,
             io_queue,
             io_shutdown,
@@ -202,9 +227,19 @@ impl WorkerHub {
         self.cover_gen.load(Ordering::Relaxed)
     }
 
+    pub fn current_single_cover_gen(&self) -> u64 {
+        self.single_cover_gen.load(Ordering::Relaxed)
+    }
+
     pub fn cancel_covers(&mut self) {
         self.cover_gen.fetch_add(1, Ordering::Relaxed);
         self.cover_cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancel_single_covers(&mut self) {
+        self.single_cover_cancel.store(true, Ordering::Relaxed);
+        self.single_cover_cancel = Arc::new(AtomicBool::new(false));
+        self.single_cover_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn cancel_all(&mut self) {
@@ -212,12 +247,20 @@ impl WorkerHub {
         self.scan_cancel.store(true, Ordering::Relaxed);
         self.cover_gen.fetch_add(1, Ordering::Relaxed);
         self.cover_cancel.store(true, Ordering::Relaxed);
+        self.single_cover_gen.fetch_add(1, Ordering::Relaxed);
+        self.single_cover_cancel.store(true, Ordering::Relaxed);
         self.io_shutdown.store(true, Ordering::Relaxed);
         let (lock, cv) = &*self.io_queue;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         drop(guard);
         cv.notify_all();
+
+        // 给正在运行的封面抽帧线程短暂窗口，让其感知取消并 kill / wait ffmpeg 子进程
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while self.active_cover_tasks.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
     }
 
     pub fn start_scan(&mut self, roots: Vec<LibraryRoot>, prune_after: bool) {
@@ -226,27 +269,43 @@ impl WorkerHub {
         self.scan_cancel = Arc::clone(&cancel);
         let gen = self.scan_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let tx = self.tx.clone();
+        let tx_err = self.tx.clone();
         let hwnd = self.hwnd;
 
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("library-scanner".to_string())
             .spawn(move || {
-                let result = scanner::scan_roots(&roots, &cancel, |p| {
-                    let _ = tx.send(WorkerEvent::ScanProgress {
-                        gen,
-                        message: p.message,
-                        done: p.done,
-                        total: p.total,
-                    });
-                    hwnd.notify();
-                });
+                let (result, panicked) = match catch_unwind(AssertUnwindSafe(|| {
+                    scanner::scan_roots(&roots, &cancel, |p| {
+                        let _ = tx.send(WorkerEvent::ScanProgress {
+                            gen,
+                            message: p.message,
+                            done: p.done,
+                            total: p.total,
+                        });
+                        hwnd.notify();
+                    })
+                })) {
+                    Ok(res) => (res, false),
+                    Err(_) => (empty_scan_result(), true),
+                };
                 let _ = tx.send(WorkerEvent::ScanFinished {
                     gen,
                     result,
                     prune_after,
+                    panicked,
                 });
                 hwnd.notify();
             });
+        if spawn_res.is_err() {
+            let _ = tx_err.send(WorkerEvent::ScanFinished {
+                gen,
+                result: empty_scan_result(),
+                prune_after,
+                panicked: true,
+            });
+            hwnd.notify();
+        }
     }
 
     pub fn start_cover_batch(
@@ -281,48 +340,59 @@ impl WorkerHub {
             let done = Arc::clone(&done);
             let failed = Arc::clone(&failed);
             let remaining = Arc::clone(&remaining);
+            let task_guard = TaskGuard::enter(&self.active_cover_tasks);
+            let remaining_err = Arc::clone(&remaining);
+            let failed_err = Arc::clone(&failed);
+            let cancel_err = Arc::clone(&cancel);
             let tx = self.tx.clone();
+            let tx_err = self.tx.clone();
             let hwnd = self.hwnd;
 
-            let _ = thread::Builder::new()
+            let spawn_res = thread::Builder::new()
                 .name(format!("cover-worker-{idx}"))
                 .spawn(move || {
-                    loop {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
+                    let _task_guard = task_guard;
+                    let run_res = catch_unwind(AssertUnwindSafe(|| {
+                        loop {
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let next = {
+                                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.pop_front()
+                            };
+                            let Some(job) = next else {
+                                break;
+                            };
+                            let ok = job.output_path.is_file()
+                                || covers.extract_cover(
+                                    &job.video_path,
+                                    &job.output_path,
+                                    width,
+                                    ratio,
+                                    0,
+                                    &cancel,
+                                );
+                            if cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if !ok {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _ = tx.send(WorkerEvent::CoverExtracted {
+                                gen,
+                                series_key: job.series_key,
+                                output_path: job.output_path.to_string_lossy().into_owned(),
+                                ok,
+                                done: completed,
+                                total,
+                            });
+                            hwnd.notify();
                         }
-                        let next = {
-                            let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.pop_front()
-                        };
-                        let Some(job) = next else {
-                            break;
-                        };
-                        let ok = job.output_path.is_file()
-                            || covers.extract_cover(
-                                &job.video_path,
-                                &job.output_path,
-                                width,
-                                ratio,
-                                0,
-                                &cancel,
-                            );
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if !ok {
-                            failed.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        let _ = tx.send(WorkerEvent::CoverExtracted {
-                            gen,
-                            series_key: job.series_key,
-                            output_path: job.output_path.to_string_lossy().into_owned(),
-                            ok,
-                            done: completed,
-                            total,
-                        });
-                        hwnd.notify();
+                    }));
+                    if run_res.is_err() {
+                        failed.fetch_add(1, Ordering::Relaxed);
                     }
 
                     if remaining.fetch_sub(1, Ordering::AcqRel) == 1
@@ -335,6 +405,16 @@ impl WorkerHub {
                         hwnd.notify();
                     }
                 });
+            if spawn_res.is_err()
+                && remaining_err.fetch_sub(1, Ordering::AcqRel) == 1
+                && !cancel_err.load(Ordering::Relaxed)
+            {
+                let _ = tx_err.send(WorkerEvent::CoverBatchFinished {
+                    gen,
+                    failed: failed_err.load(Ordering::Relaxed),
+                });
+                hwnd.notify();
+            }
         }
     }
 
@@ -348,24 +428,47 @@ impl WorkerHub {
         ratio: f64,
         variant: u32,
     ) {
+        let task_guard = TaskGuard::enter(&self.active_cover_tasks);
+        let cancel = Arc::clone(&self.single_cover_cancel);
+        let clear_gen = self.single_cover_gen.load(Ordering::Relaxed);
+        let series_key_err = series_key.clone();
+        let output_str = output_path.to_string_lossy().into_owned();
+        let output_str_err = output_str.clone();
         let tx = self.tx.clone();
+        let tx_err = self.tx.clone();
         let hwnd = self.hwnd;
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("cover-recapture".to_string())
             .spawn(move || {
-                let cancel = AtomicBool::new(false);
-                let ok = covers.extract_cover(&video_path, &output_path, width, ratio, variant, &cancel);
+                let _task_guard = task_guard;
+                let ok = catch_unwind(AssertUnwindSafe(|| {
+                    covers.extract_cover(&video_path, &output_path, width, ratio, variant, &cancel)
+                }))
+                .unwrap_or(false);
                 let _ = tx.send(WorkerEvent::SingleCoverFinished {
                     series_key,
-                    output_path: output_path.to_string_lossy().into_owned(),
+                    output_path: output_str,
+                    clear_gen,
+                    variant,
                     ok,
                 });
                 hwnd.notify();
             });
+        if spawn_res.is_err() {
+            let _ = tx_err.send(WorkerEvent::SingleCoverFinished {
+                series_key: series_key_err,
+                output_path: output_str_err,
+                clear_gen,
+                variant,
+                ok: false,
+            });
+            hwnd.notify();
+        }
     }
 
     pub fn clear_covers(&mut self, storage: Arc<AppStorage>) {
         self.cancel_covers();
+        self.cancel_single_covers();
         let tx = self.tx.clone();
         let hwnd = self.hwnd;
         let _ = thread::spawn(move || {
@@ -445,5 +548,17 @@ impl WorkerHub {
             });
             hwnd.notify();
         });
+    }
+}
+
+fn empty_scan_result() -> ScanResult {
+    ScanResult {
+        series: Vec::new(),
+        file_count: 0,
+        skipped: 0,
+        skipped_links: 0,
+        offline_roots: Vec::new(),
+        elapsed: Duration::ZERO,
+        cancelled: false,
     }
 }

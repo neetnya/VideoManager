@@ -38,16 +38,21 @@ fn main() {
     };
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
-    std::panic::set_hook(Box::new(|info| {
-        let msg = util::to_wide(&format!("程序发生未处理的错误，即将退出：\n\n{info}"));
-        let title = util::to_wide("VideoManager - 错误");
-        unsafe {
-            MessageBoxW(
-                HWND::default(),
-                PCWSTR(msg.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                MB_OK | MB_ICONERROR,
-            );
+    let main_tid = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("VideoManager panic: {info}");
+        let will_abort = cfg!(panic = "abort") || std::thread::current().id() == main_tid;
+        if will_abort {
+            let msg = util::to_wide(&format!("程序发生未处理的错误，即将退出：\n\n{info}"));
+            let title = util::to_wide("VideoManager - 错误");
+            unsafe {
+                MessageBoxW(
+                    HWND::default(),
+                    PCWSTR(msg.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
         }
     }));
 

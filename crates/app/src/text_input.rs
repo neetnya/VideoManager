@@ -17,7 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_A, VK_CONTROL, VK_ESCAPE, VK_F, VK_F5, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, GetParent, GetWindowTextLengthW, GetWindowTextW, MoveWindow,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, GetParent, GetWindowTextLengthW,
+    GetWindowTextW, MoveWindow,
     PostMessageW, SendMessageW, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, ES_LEFT, GWLP_USERDATA,
     GWLP_WNDPROC, HMENU, SW_HIDE, SW_SHOWNA, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR,
     WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WNDPROC, WS_CHILD, WS_TABSTOP,
@@ -106,13 +107,6 @@ impl DarkTextInput {
 
     pub fn is_suppressing_change(&self) -> bool {
         self.suppress_change
-    }
-
-    pub fn focus_and_select_all(&self) {
-        unsafe {
-            let _ = SetFocus(self.hwnd);
-            SendMessageW(self.hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
-        }
     }
 
     pub fn text(&self) -> String {
@@ -225,6 +219,12 @@ pub unsafe fn create_ui_font(dpi: u32, size_dip: f32, semibold: bool) -> HFONT {
     CreateFontIndirectW(&lf)
 }
 
+/// 将焦点移至指定 `EDIT` 控件并全选其内容（供调用方在释放窗口可变借用后安全调用）。
+pub unsafe fn focus_hwnd_select_all(hwnd: HWND) {
+    let _ = SetFocus(hwnd);
+    SendMessageW(hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
+}
+
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -233,7 +233,7 @@ unsafe extern "system" fn edit_subclass_proc(
 ) -> LRESULT {
     let ptr = util::get_window_ptr(hwnd, GWLP_USERDATA) as *mut SubclassData;
     if ptr.is_null() {
-        return LRESULT(0);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     let prev_proc = (*ptr).prev_proc;
     let control_id = (*ptr).control_id;
