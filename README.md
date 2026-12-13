@@ -1,6 +1,6 @@
 # VideoManager
 
-面向 Windows 10 / 11 的轻量级本地视频媒体库管理器，使用 **Rust + 原生 Win32 + Direct2D / DirectWrite / WIC** 重写（不兼容旧版配置与缓存格式）。
+面向 Windows 10 / 11 的轻量级本地视频媒体库管理器，使用 **Rust + 原生 Win32 + Direct2D / DirectWrite / WIC** 开发
 
 ## 主要功能
 
