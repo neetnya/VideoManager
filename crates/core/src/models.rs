@@ -344,10 +344,6 @@ fn trim_show_prefix(text: &str, prefix: Option<&str>) -> String {
             return simp_text;
         }
         pi += 1;
-        if pi == prefix_norm.len() {
-            cut_byte = byte_idx + ch.len_utf8();
-            break;
-        }
     }
 
     if pi < prefix_norm.len() {
@@ -505,4 +501,49 @@ pub fn system_time_to_unix(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    #[test]
+    fn display_name_strips_trailing_punctuation_after_show_title() {
+        let file_name = "[ANi] 轉生哥布林有問題嗎？ - 11 [1080P][Baha][WEB-DL][AAC AVC][CHT].mp4";
+        let parsed = parser::parse_file_name(file_name);
+        let media = MediaFile {
+            full_path: format!(r"D:\Anime\{file_name}"),
+            file_name: file_name.to_string(),
+            folder_path: r"D:\Anime".to_string(),
+            root_path: r"D:\Anime".to_string(),
+            show_title: chinese::to_simplified_opt(parsed.show_title.as_deref()),
+            episode_title: chinese::to_simplified_opt(parsed.episode_title.as_deref()),
+            season: parsed.season,
+            episode: parsed.episode,
+            special_number: parsed.special_number,
+            is_special: parsed.is_special,
+            release_group: parsed.release_group,
+            size_bytes: 0,
+            modified_unix: 0,
+        };
+        assert_eq!(media.episode, Some(11));
+        assert_eq!(media.display_name(), "第 11 集");
+    }
+
+    #[test]
+    fn trim_show_prefix_handles_punctuation_and_plain_titles() {
+        assert_eq!(
+            trim_show_prefix("轉生哥布林有問題嗎？ 11", Some("转生哥布林有问题吗?")),
+            "11"
+        );
+        assert_eq!(
+            trim_show_prefix("轉生哥布林有問題嗎？", Some("转生哥布林有问题吗?")),
+            ""
+        );
+        assert_eq!(
+            trim_show_prefix("干物妹！小埋！ 03 小埋的日常", Some("干物妹!小埋!")),
+            "03 小埋的日常"
+        );
+    }
 }

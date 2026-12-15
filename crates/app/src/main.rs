@@ -41,6 +41,7 @@ fn main() {
     let main_tid = std::thread::current().id();
     std::panic::set_hook(Box::new(move |info| {
         eprintln!("VideoManager panic: {info}");
+        append_crash_log(&format!("{info}"));
         let will_abort = cfg!(panic = "abort") || std::thread::current().id() == main_tid;
         if will_abort {
             let msg = util::to_wide(&format!("程序发生未处理的错误，即将退出：\n\n{info}"));
@@ -74,5 +75,20 @@ fn main() {
         if com_ok {
             CoUninitialize();
         }
+    }
+}
+
+#[cfg(windows)]
+fn append_crash_log(detail: &str) {
+    use std::io::Write;
+    let storage = videomanager_core::storage::AppStorage::open(None);
+    let path = storage.data_dir().join("crash.log");
+    let ts = videomanager_core::models::now_unix_secs();
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{ts}] {detail}");
     }
 }

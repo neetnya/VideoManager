@@ -109,12 +109,14 @@ pub struct ScrollbarLayout {
 
 impl ScrollbarLayout {
     pub fn compute(track: D2D_RECT_F, content_height: f32, offset: f32) -> Option<Self> {
-        let viewport_height = (track.bottom - track.top).max(1.0);
-        if content_height <= viewport_height + 1.0 {
+        let viewport_height = track.bottom - track.top;
+        if !(viewport_height > 1.0) || !(content_height > viewport_height + 1.0) {
             return None;
         }
         let max_scroll = content_height - viewport_height;
-        let thumb_h = (viewport_height * (viewport_height / content_height)).clamp(32.0, viewport_height);
+        let min_thumb = 32.0f32.min(viewport_height);
+        let thumb_h =
+            (viewport_height * (viewport_height / content_height)).clamp(min_thumb, viewport_height);
         let travel = (viewport_height - thumb_h).max(1.0);
         let ratio = (offset / max_scroll).clamp(0.0, 1.0);
         let top = track.top + travel * ratio;

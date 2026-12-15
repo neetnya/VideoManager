@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, IMAGE_ICON,
     LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE,
     SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WHEEL_DELTA, WINDOWPLACEMENT,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLOREDIT,
@@ -1837,6 +1838,9 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        if IsIconic(hwnd).as_bool() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
         if IsZoomed(hwnd).as_bool() {
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1944,6 +1948,9 @@ unsafe extern "system" fn main_wnd_proc(
             }
         }
         WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize || IsIconic(hwnd).as_bool() {
+                return LRESULT(0);
+            }
             let w_px = (lparam.0 as u32) & 0xFFFF;
             let h_px = ((lparam.0 as u32) >> 16) & 0xFFFF;
             app.state.maximized = IsZoomed(hwnd).as_bool();
